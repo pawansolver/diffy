@@ -25,7 +25,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 
 from agent.orchestrator import get_agent_orchestrator
 from config import ConfigLoader, GithubConfig
-from memory.pg_memory import get_memory_manager
+from memory.pg_memory import get_embedding_backend_status, get_memory_manager
 from router.analyzer import ProblemAnalyzer
 from router.registry import get_skill_registry
 from router.skill_router import DynamicSkillRouter
@@ -36,8 +36,18 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+def require_mcp_api_key() -> str:
+    """Require MCP_API_KEY to be configured before exposing HTTP/Agent API endpoints."""
+    key = os.getenv("MCP_API_KEY", "").strip()
+    if not key:
+        raise RuntimeError(
+            "MCP_API_KEY is mandatory and must be configured before starting Diffy HTTP server."
+        )
+    return key
+
+
 class ApiKeyMiddleware(BaseHTTPMiddleware):
-    """Protect HTTP MCP, Agent API, and instruction routes when MCP_API_KEY is configured."""
+    """Enforce mandatory bearer authentication (or paired fluai_dev_ device token) on HTTP endpoints."""
 
     async def dispatch(self, request: Request, call_next):
         if request.url.path == "/health":
@@ -45,7 +55,11 @@ class ApiKeyMiddleware(BaseHTTPMiddleware):
 
         expected_key = os.getenv("MCP_API_KEY", "").strip()
         if not expected_key:
-            return await call_next(request)
+            logger.error("Rejected HTTP request to %s: MCP_API_KEY is not configured.", request.url.path)
+            return JSONResponse(
+                {"error": "server_misconfigured", "message": "MCP_API_KEY is mandatory and not configured"},
+                status_code=503,
+            )
 
         # Allow per-device paired tokens (`fluai_dev_...`) only on chat/models Agent API endpoints
         device_token = request.headers.get("x-device-token", "").strip()
@@ -432,12 +446,18 @@ You have MCP tools available:
 
 
 async def health_endpoint(request: Request):
-    """Health check endpoint reporting server + Neon Postgres memory readiness."""
+    """Health check endpoint reporting server, Neon Postgres memory, and LLM backend readiness."""
     mem = get_memory_manager()
     return JSONResponse({
         "status": "ok",
         "message": "Diffy Agent API & Skills MCP Server is running",
         "postgres_configured": mem.enabled,
+        "orchestrator": "langgraph",
+        "embedding_backend": get_embedding_backend_status(),
+        "langfuse_configured": bool(os.getenv("LANGFUSE_PUBLIC_KEY", "").strip() and os.getenv("LANGFUSE_SECRET_KEY", "").strip()),
+        "llm_provider": os.getenv("DIFFY_LLM_PROVIDER", "auto"),
+        "ollama_configured": bool(os.getenv("OLLAMA_BASE_URL", "").strip()),
+        "ollama_model": os.getenv("DIFFY_OLLAMA_MODEL", ""),
     })
 
 
@@ -481,19 +501,54 @@ def build_http_app(server_instance: SkillsProviderServer):
     mem = get_memory_manager()
     orchestrator = get_agent_orchestrator(skill_loader=server_instance.load_skill_markdown)
 
+    async def _fetch_installed_ollama_models() -> List[str]:
+        """Fetch currently installed model tags from configured Ollama server."""
+        ollama_base = os.getenv("OLLAMA_BASE_URL", "").strip().rstrip("/")
+        if not ollama_base:
+            return []
+        try:
+            async with httpx.AsyncClient(timeout=1.5) as client:
+                r = await client.get(f"{ollama_base}/api/tags")
+                r.raise_for_status()
+                models_raw = (r.json() or {}).get("models") or []
+                seen = set()
+                names: List[str] = []
+                for item in models_raw:
+                    name = str((item or {}).get("name") or "").strip()
+                    if name and name not in seen:
+                        seen.add(name)
+                        names.append(name)
+                return names
+        except Exception as e:
+            logger.debug(f"Could not list Ollama models from {ollama_base}: {e}")
+            return []
+
     async def v1_models_endpoint(request: Request):
-        return JSONResponse({
-            "object": "list",
-            "data": [
+        now_ts = int(time.time())
+        model_entries = [
+            {
+                "id": "diffy-agent",
+                "object": "model",
+                "created": now_ts,
+                "owned_by": "diffy-agent",
+                "name": "Aether Human-Centered Agent (Diffy)",
+            }
+        ]
+        existing_ids = {"diffy-agent"}
+        for ollama_name in await _fetch_installed_ollama_models():
+            if ollama_name in existing_ids:
+                continue
+            existing_ids.add(ollama_name)
+            model_entries.append(
                 {
-                    "id": "diffy-agent",
+                    "id": ollama_name,
                     "object": "model",
-                    "created": int(time.time()),
-                    "owned_by": "diffy-agent",
-                    "name": "Aether Human-Centered Agent (Diffy)",
+                    "created": now_ts,
+                    "owned_by": "diffy-ollama",
+                    "name": f"{ollama_name} (Diffy + Ollama)",
                 }
-            ],
-        })
+            )
+        return JSONResponse({"object": "list", "data": model_entries})
 
     async def v1_chat_completions_endpoint(request: Request):
         try:
@@ -513,41 +568,52 @@ def build_http_app(server_instance: SkillsProviderServer):
                 return JSONResponse({"error": {"message": "Invalid or revoked device token"}}, status_code=401)
 
         user_id, session_id, channel = _resolve_request_identity(request, payload, resolved_device=resolved_device)
+
+        if payload.get("stream"):
+            async def sse_gen():
+                async for chunk in orchestrator.handle_chat_completion_stream(
+                    payload=payload,
+                    user_id=user_id,
+                    session_id=session_id,
+                    channel=channel,
+                ):
+                    yield f"data: {json.dumps(chunk)}\n\n"
+                yield "data: [DONE]\n\n"
+
+            return StreamingResponse(sse_gen(), media_type="text/event-stream")
+
         result = await orchestrator.handle_chat_completion(
             payload=payload,
             user_id=user_id,
             session_id=session_id,
             channel=channel,
         )
-
-        if payload.get("stream"):
-            content = result["choices"][0]["message"]["content"]
-            cmpl_id = result["id"]
-            created = result["created"]
-            model = result["model"]
-
-            async def sse_gen():
-                chunk = {
-                    "id": cmpl_id,
-                    "object": "chat.completion.chunk",
-                    "created": created,
-                    "model": model,
-                    "choices": [{"index": 0, "delta": {"role": "assistant", "content": content}, "finish_reason": None}],
-                }
-                yield f"data: {json.dumps(chunk)}\n\n"
-                stop_chunk = {
-                    "id": cmpl_id,
-                    "object": "chat.completion.chunk",
-                    "created": created,
-                    "model": model,
-                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-                }
-                yield f"data: {json.dumps(stop_chunk)}\n\n"
-                yield "data: [DONE]\n\n"
-
-            return StreamingResponse(sse_gen(), media_type="text/event-stream")
-
         return JSONResponse(result)
+
+    async def v1_sessions_close_endpoint(request: Request):
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+
+        resolved_device = None
+        dev_token = request.headers.get("x-device-token", "").strip()
+        auth_hdr = request.headers.get("authorization", "").strip()
+        if not dev_token and auth_hdr.startswith("Bearer fluai_dev_"):
+            dev_token = auth_hdr[7:].strip()
+        if dev_token:
+            resolved_device = await mem.resolve_device_user(dev_token)
+            if not resolved_device:
+                return JSONResponse({"error": {"message": "Invalid or revoked device token"}}, status_code=401)
+
+        user_id, session_id, _ = _resolve_request_identity(request, payload, resolved_device=resolved_device)
+        target_sid = str(payload.get("session_id") or session_id).strip()
+        run_bg = bool(payload.get("background", True))
+        if run_bg:
+            asyncio.create_task(orchestrator.summarize_and_close_session(user_id=user_id, session_id=target_sid))
+            return JSONResponse({"status": "scheduled", "user_id": user_id, "session_id": target_sid}, status_code=202)
+        summary_res = await orchestrator.summarize_and_close_session(user_id=user_id, session_id=target_sid)
+        return JSONResponse({"user_id": user_id, "session_id": target_sid, **summary_res})
 
     async def v1_devices_pair_endpoint(request: Request):
         try:
@@ -594,6 +660,7 @@ def build_http_app(server_instance: SkillsProviderServer):
         StarletteRoute("/admin/cache/refresh", cache_refresh_endpoint, methods=["POST"]),
         StarletteRoute("/v1/models", v1_models_endpoint, methods=["GET"]),
         StarletteRoute("/v1/chat/completions", v1_chat_completions_endpoint, methods=["POST"]),
+        StarletteRoute("/v1/sessions/close", v1_sessions_close_endpoint, methods=["POST"]),
         StarletteRoute("/v1/devices/pair", v1_devices_pair_endpoint, methods=["POST"]),
         StarletteRoute("/v1/devices/resolve", v1_devices_resolve_endpoint, methods=["POST"]),
     ]
@@ -658,12 +725,15 @@ def run_http_server(config_file: str, port: int, gateway_url: str = None):
         heartbeat_thread.start()
         logger.info(f"Heartbeat thread started (gateway: {gateway_host}:{gateway_port_num})")
 
+    try:
+        require_mcp_api_key()
+    except RuntimeError as e:
+        logger.critical(str(e))
+        sys.exit(1)
+
     mcp_app = build_http_app(server_instance)
     logger.info("Custom routes injected: /health, /v1/models, /v1/chat/completions, /v1/devices/pair")
-    if os.getenv("MCP_API_KEY", "").strip():
-        logger.info("HTTP bearer authentication enabled")
-    else:
-        logger.warning("MCP_API_KEY is not set; HTTP endpoints are unauthenticated")
+    logger.info("Mandatory HTTP bearer authentication enabled (MCP_API_KEY)")
     uvicorn.run(mcp_app, host="0.0.0.0", port=port)
 
 

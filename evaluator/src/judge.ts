@@ -77,7 +77,9 @@ export async function judgeOne(
   const jcfg = cfg.judge;
   const jprov = getProvider(cfg, jcfg.provider);
   const key = providerKey(jprov);
-  if (!key) return emptyScores(profile, `judge error: no API key for provider '${jcfg.provider}'`);
+  if (!key && !["diffy_agent", "ollama"].includes(jcfg.provider)) {
+    return emptyScores(profile, `judge error: no API key for provider '${jcfg.provider}'`);
+  }
 
   // Tool-result digest. NOTE: the judge MUST see at least what the model saw
   // (tool results are truncated to 12k chars in MCPTools.call). A tighter cap

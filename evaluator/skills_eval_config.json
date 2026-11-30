@@ -8,6 +8,10 @@
         "X-Channel": "eval"
       }
     },
+    "ollama": {
+      "base_url": "http://127.0.0.1:11434/v1",
+      "extra_headers": {}
+    },
     "openai": {
       "base_url": "https://api.openai.com/v1",
       "api_key_env": "OPENAI_API_KEY",
@@ -29,14 +33,19 @@
       "provider": "diffy_agent"
     },
     {
+      "id": "gemma3:1b",
+      "label": "gemma3:1b (Local Ollama Direct)",
+      "provider": "ollama"
+    },
+    {
       "id": "gpt-4o-mini",
       "label": "gpt-4o-mini",
       "provider": "openai"
     }
   ],
   "judge": {
-    "id": "gpt-4o",
-    "provider": "openai",
+    "id": "gemma3:1b",
+    "provider": "ollama",
     "temperature": 0.0
   },
   "run": {

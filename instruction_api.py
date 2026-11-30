@@ -28,13 +28,16 @@ app = FastAPI(title="Skills Instruction API", version="1.0.0")
 
 @app.middleware("http")
 async def require_api_key(request: Request, call_next):
-    """Protect instruction routes when MCP_API_KEY is configured."""
+    """Enforce mandatory bearer authentication on instruction routes."""
     if request.url.path == "/health":
         return await call_next(request)
 
     expected_key = os.getenv("MCP_API_KEY", "").strip()
     if not expected_key:
-        return await call_next(request)
+        return JSONResponse(
+            status_code=503,
+            content={"detail": "MCP_API_KEY is mandatory and not configured"},
+        )
 
     authorization = request.headers.get("authorization", "")
     if not hmac.compare_digest(authorization, f"Bearer {expected_key}"):

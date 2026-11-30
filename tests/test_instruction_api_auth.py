@@ -36,6 +36,14 @@ class InstructionApiAuthTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(response.status_code, 200)
 
+    @patch.dict(os.environ, {"MCP_API_KEY": ""}, clear=False)
+    async def test_empty_api_key_fails_closed_503(self):
+        response = await self.client.get(
+            "/get-base-instruction",
+            headers={"X-OpenWebUI-User-Id": "victim_user"},
+        )
+        self.assertEqual(response.status_code, 503)
+
 
 if __name__ == "__main__":
     unittest.main()

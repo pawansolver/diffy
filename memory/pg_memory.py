@@ -23,14 +23,21 @@ import secrets
 import threading
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
+import httpx
 import psycopg
 from psycopg.rows import dict_row
 
 logger = logging.getLogger("diffy.memory.pg")
 
 EMBEDDING_DIM = 384
+DEFAULT_FASTEMBED_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+
+_FASTEMBED_LOCK = threading.Lock()
+_FASTEMBED_MODEL: Any = None
+_FASTEMBED_UNAVAILABLE = False
+_LAST_EMBEDDING_BACKEND = "uninitialized"
 
 _SENSITIVE_DISCLOSURE_PATTERN = re.compile(
     r"(depress|suicid|self.?harm|abuse|medic|mental|violenc|assault|beat|mar.?peet|dahej|आत्महत्या|मारपीट|हिंसा)",
@@ -42,14 +49,13 @@ def _hash_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
-def _compute_text_embedding(text: str, dim: int = EMBEDDING_DIM) -> List[float]:
-    """Deterministic normalized bag-of-ngrams embedding for offline/low-latency pgvector search."""
+def _compute_hash_embedding(text: str, dim: int = EMBEDDING_DIM) -> List[float]:
+    """Deterministic normalized bag-of-ngrams embedding used only as offline/low-RAM fallback."""
     vec = [0.0] * dim
     tokens = re.findall(r"[\w\u0900-\u097F]+", (text or "").lower())
     if not tokens:
         return vec
     for tok in tokens:
-        # Unigram + character trigram hashing for Hinglish/Hindi robustness
         grams = [tok] + [tok[i : i + 3] for i in range(max(0, len(tok) - 2))]
         for g in grams:
             h = int(hashlib.blake2b(g.encode("utf-8"), digest_size=8).hexdigest(), 16)
@@ -62,6 +68,143 @@ def _compute_text_embedding(text: str, dim: int = EMBEDDING_DIM) -> List[float]:
     return vec
 
 
+def _fit_vector_dim(raw_vec: List[float], dim: int = EMBEDDING_DIM) -> List[float]:
+    """Normalize and resize/pad an embedding vector cleanly to the target pgvector dimension."""
+    vals = [float(v) for v in raw_vec]
+    if len(vals) > dim:
+        vals = vals[:dim]
+    elif len(vals) < dim:
+        vals = vals + [0.0] * (dim - len(vals))
+    norm = math.sqrt(sum(v * v for v in vals))
+    if norm > 0:
+        vals = [round(v / norm, 6) for v in vals]
+    return vals
+
+
+def _get_fastembed_model() -> Any:
+    """Lazy-load a local 384-dim ONNX FastEmbed model once per process."""
+    global _FASTEMBED_MODEL, _FASTEMBED_UNAVAILABLE
+    if _FASTEMBED_UNAVAILABLE:
+        return None
+    if _FASTEMBED_MODEL is not None:
+        return _FASTEMBED_MODEL
+    with _FASTEMBED_LOCK:
+        if _FASTEMBED_MODEL is not None:
+            return _FASTEMBED_MODEL
+        if _FASTEMBED_UNAVAILABLE:
+            return None
+        try:
+            from fastembed import TextEmbedding
+
+            model_name = os.getenv("DIFFY_FASTEMBED_MODEL", DEFAULT_FASTEMBED_MODEL).strip() or DEFAULT_FASTEMBED_MODEL
+            local_only = os.getenv("DIFFY_FASTEMBED_LOCAL_ONLY", "false").lower() == "true"
+            _FASTEMBED_MODEL = TextEmbedding(model_name=model_name, local_files_only=local_only)
+            logger.info(f"Initialized local 384-dim FastEmbed model: {model_name}")
+            return _FASTEMBED_MODEL
+        except Exception as e:
+            _FASTEMBED_UNAVAILABLE = True
+            logger.warning(f"FastEmbed model unavailable, will try remote/fallback embedders: {e}")
+            return None
+
+
+def _try_gemini_embedding_sync(text: str, dim: int = EMBEDDING_DIM) -> Optional[List[float]]:
+    gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not gemini_key:
+        return None
+    try:
+        from google import genai
+        from google.genai import types
+
+        client = genai.Client(api_key=gemini_key)
+        model_name = os.getenv("DIFFY_GEMINI_EMBED_MODEL", "gemini-embedding-001").strip()
+        resp = client.models.embed_content(
+            model=model_name,
+            contents=(text or " ").strip()[:2000],
+            config=types.EmbedContentConfig(output_dimensionality=dim),
+        )
+        embeddings = getattr(resp, "embeddings", None) or []
+        if embeddings and getattr(embeddings[0], "values", None):
+            return _fit_vector_dim(list(embeddings[0].values), dim=dim)
+    except Exception as e:
+        logger.warning(f"Gemini embedding failed, falling back: {e}")
+    return None
+
+
+def _try_ollama_embedding_sync(text: str, dim: int = EMBEDDING_DIM) -> Optional[List[float]]:
+    ollama_base = os.getenv("OLLAMA_BASE_URL", "").strip().rstrip("/")
+    embed_model = os.getenv("DIFFY_OLLAMA_EMBED_MODEL", "").strip()
+    if not ollama_base or not embed_model:
+        return None
+    try:
+        r = httpx.post(
+            f"{ollama_base}/api/embed",
+            json={"model": embed_model, "input": (text or " ").strip()[:2000]},
+            timeout=10.0,
+        )
+        r.raise_for_status()
+        data = r.json() or {}
+        embs = data.get("embeddings") or []
+        if embs and isinstance(embs[0], list):
+            return _fit_vector_dim(embs[0], dim=dim)
+    except Exception as e:
+        logger.warning(f"Ollama embedding failed for '{embed_model}': {e}")
+    return None
+
+
+def _compute_text_embedding(text: str, dim: int = EMBEDDING_DIM) -> List[float]:
+    """Compute a 384-dim semantic embedding using FastEmbed, Ollama/Gemini, or hash fallback."""
+    global _LAST_EMBEDDING_BACKEND
+    clean_text = (text or "").strip()
+    if not clean_text:
+        return [0.0] * dim
+
+    backend = os.getenv("DIFFY_EMBEDDING_BACKEND", "auto").strip().lower()
+    if backend == "hash":
+        _LAST_EMBEDDING_BACKEND = "hash"
+        return _compute_hash_embedding(clean_text, dim=dim)
+
+    if backend in ("fastembed", "auto") and os.getenv("DIFFY_FASTEMBED_ENABLED", "true").lower() == "true":
+        fe_model = _get_fastembed_model()
+        if fe_model is not None:
+            try:
+                vec = list(next(iter(fe_model.embed([clean_text[:2000]]))))
+                _LAST_EMBEDDING_BACKEND = "fastembed"
+                return _fit_vector_dim(vec, dim=dim)
+            except Exception as e:
+                logger.warning(f"FastEmbed inference failed, trying fallback embedder: {e}")
+
+    if backend in ("ollama", "auto"):
+        vec = _try_ollama_embedding_sync(clean_text, dim=dim)
+        if vec is not None:
+            _LAST_EMBEDDING_BACKEND = "ollama"
+            return vec
+
+    if backend in ("gemini", "auto"):
+        vec = _try_gemini_embedding_sync(clean_text, dim=dim)
+        if vec is not None:
+            _LAST_EMBEDDING_BACKEND = "gemini"
+            return vec
+
+    if _LAST_EMBEDDING_BACKEND != "hash":
+        logger.warning("No neural embedding backend succeeded; using deterministic hash embedding fallback.")
+    _LAST_EMBEDDING_BACKEND = "hash"
+    return _compute_hash_embedding(clean_text, dim=dim)
+
+
+async def compute_embedding_async(text: str, dim: int = EMBEDDING_DIM) -> List[float]:
+    """Non-blocking async wrapper for 384-dim embedding generation."""
+    return await asyncio.to_thread(_compute_text_embedding, text, dim)
+
+
+def get_embedding_backend_status() -> Dict[str, Any]:
+    return {
+        "configured_backend": os.getenv("DIFFY_EMBEDDING_BACKEND", "auto").strip().lower(),
+        "fastembed_model": os.getenv("DIFFY_FASTEMBED_MODEL", DEFAULT_FASTEMBED_MODEL),
+        "last_used_backend": _LAST_EMBEDDING_BACKEND,
+        "embedding_dim": EMBEDDING_DIM,
+    }
+
+
 def _vector_literal(vec: List[float]) -> str:
     return "[" + ",".join(f"{v:.6f}" for v in vec) + "]"
 
@@ -70,7 +213,8 @@ class PostgresMemoryManager:
     """Thread-safe Neon PostgreSQL + pgvector memory store for Diffy Agent API."""
 
     def __init__(self, database_url: Optional[str] = None):
-        self.database_url = (database_url or os.getenv("DATABASE_URL", "")).strip()
+        raw_url = os.getenv("DATABASE_URL", "") if database_url is None else database_url
+        self.database_url = raw_url.strip()
         self._schema_initialized = False
         self._init_lock = asyncio.Lock()
         self._conn_lock = threading.Lock()
@@ -381,7 +525,7 @@ class PostgresMemoryManager:
             logger.warning("Skipped storing sensitive disclosure in semantic facts for user privacy.")
             return False
         await self.ensure_schema()
-        vec = _vector_literal(_compute_text_embedding(f"{fact_key}: {fact_value}"))
+        vec = _vector_literal(await compute_embedding_async(f"{fact_key}: {fact_value}"))
 
         def _op():
             with self._connect() as conn:
@@ -408,7 +552,7 @@ class PostgresMemoryManager:
         if not self.enabled or not user_id or user_id == "default_user":
             return []
         await self.ensure_schema()
-        vec = _vector_literal(_compute_text_embedding(query))
+        vec = _vector_literal(await compute_embedding_async(query))
 
         def _op() -> List[Dict[str, Any]]:
             with self._connect() as conn:
@@ -428,7 +572,65 @@ class PostgresMemoryManager:
 
         return await asyncio.to_thread(_op)
 
-    # ── Episodic Memory (Cross-Session Summaries) ─────────────────────────
+    # ── Episodic Memory (Once-Per-Session Cross-Session Summaries) ────────
+
+    async def upsert_session_episode(
+        self,
+        user_id: str,
+        session_id: Optional[str],
+        summary: str,
+        emotion_trend: str = "neutral",
+    ) -> None:
+        """Write or replace the single episode summary row owned by `(user_id, session_id)`."""
+        if not self.enabled or not user_id or user_id == "default_user" or not summary.strip():
+            return
+        if _SENSITIVE_DISCLOSURE_PATTERN.search(summary):
+            summary = "Sensitive personal safety check-in occurred."
+        await self.ensure_schema()
+        vec = _vector_literal(await compute_embedding_async(summary))
+        clean_summary = summary.strip()
+
+        def _op():
+            with self._connect() as conn:
+                with conn.cursor() as cur:
+                    if session_id:
+                        cur.execute(
+                            """
+                            SELECT id FROM diffy_agent.episodes
+                            WHERE user_id = %s AND session_id = %s
+                            ORDER BY id DESC;
+                            """,
+                            (user_id, session_id),
+                        )
+                        existing = [r["id"] for r in cur.fetchall()]
+                        if existing:
+                            keep_id = existing[0]
+                            cur.execute(
+                                """
+                                UPDATE diffy_agent.episodes
+                                SET summary = %s, emotion_trend = %s, embedding = %s::vector, created_at = NOW()
+                                WHERE id = %s;
+                                """,
+                                (clean_summary, emotion_trend, vec, keep_id),
+                            )
+                            if len(existing) > 1:
+                                cur.execute(
+                                    "DELETE FROM diffy_agent.episodes WHERE id = ANY(%s);",
+                                    (existing[1:],),
+                                )
+                            conn.commit()
+                            return
+
+                    cur.execute(
+                        """
+                        INSERT INTO diffy_agent.episodes (user_id, session_id, summary, emotion_trend, embedding)
+                        VALUES (%s, %s, %s, %s, %s::vector);
+                        """,
+                        (user_id, session_id, clean_summary, emotion_trend, vec),
+                    )
+                conn.commit()
+
+        await asyncio.to_thread(_op)
 
     async def store_episode(
         self,
@@ -437,23 +639,56 @@ class PostgresMemoryManager:
         summary: str,
         emotion_trend: str = "neutral",
     ) -> None:
-        if not self.enabled or not user_id or user_id == "default_user" or not summary.strip():
-            return
-        if _SENSITIVE_DISCLOSURE_PATTERN.search(summary):
-            # Store sanitized thematic marker rather than explicit trauma details
-            summary = "Sensitive personal safety check-in occurred."
+        await self.upsert_session_episode(
+            user_id=user_id,
+            session_id=session_id,
+            summary=summary,
+            emotion_trend=emotion_trend,
+        )
+
+    async def get_session_transcript(
+        self,
+        user_id: str,
+        session_id: str,
+        limit: int = 30,
+    ) -> List[Dict[str, Any]]:
+        if not self.enabled or not user_id or not session_id or user_id == "default_user":
+            return []
         await self.ensure_schema()
-        vec = _vector_literal(_compute_text_embedding(summary))
+
+        def _op() -> List[Dict[str, Any]]:
+            with self._connect() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT role, content, channel, created_at
+                        FROM diffy_agent.messages
+                        WHERE user_id = %s AND session_id = %s
+                        ORDER BY id ASC
+                        LIMIT %s;
+                        """,
+                        (user_id, session_id, limit),
+                    )
+                    return [dict(r) for r in cur.fetchall()]
+
+        return await asyncio.to_thread(_op)
+
+    async def mark_session_closed(self, session_id: str, user_id: str) -> None:
+        if not self.enabled or not session_id or not user_id:
+            return
+        await self.ensure_schema()
 
         def _op():
             with self._connect() as conn:
                 with conn.cursor() as cur:
                     cur.execute(
                         """
-                        INSERT INTO diffy_agent.episodes (user_id, session_id, summary, emotion_trend, embedding)
-                        VALUES (%s, %s, %s, %s, %s::vector);
+                        UPDATE diffy_agent.sessions
+                        SET updated_at = NOW(),
+                            metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('closed', TRUE, 'closed_at', NOW()::text)
+                        WHERE session_id = %s AND user_id = %s;
                         """,
-                        (user_id, session_id, summary.strip(), emotion_trend, vec),
+                        (session_id, user_id),
                     )
                 conn.commit()
 
@@ -463,7 +698,7 @@ class PostgresMemoryManager:
         if not self.enabled or not user_id or user_id == "default_user":
             return []
         await self.ensure_schema()
-        vec = _vector_literal(_compute_text_embedding(query))
+        vec = _vector_literal(await compute_embedding_async(query))
 
         def _op() -> List[Dict[str, Any]]:
             with self._connect() as conn:
@@ -483,6 +718,47 @@ class PostgresMemoryManager:
         return await asyncio.to_thread(_op)
 
     # ── Procedural Memory & Observer Trace ────────────────────────────────
+
+    async def get_latest_turn_state(
+        self,
+        user_id: str,
+        session_id: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        if not self.enabled or not user_id or user_id == "default_user":
+            return None
+        try:
+            await self.ensure_schema()
+
+            def _op() -> Optional[Dict[str, Any]]:
+                with self._connect() as conn:
+                    with conn.cursor() as cur:
+                        if session_id:
+                            cur.execute(
+                                """
+                                SELECT analysis_json, routed_skills_json, safety_status, created_at
+                                FROM diffy_agent.turn_states
+                                WHERE user_id = %s AND session_id = %s
+                                ORDER BY id DESC LIMIT 1;
+                                """,
+                                (user_id, session_id),
+                            )
+                        else:
+                            cur.execute(
+                                """
+                                SELECT analysis_json, routed_skills_json, safety_status, created_at
+                                FROM diffy_agent.turn_states
+                                WHERE user_id = %s
+                                ORDER BY id DESC LIMIT 1;
+                                """,
+                                (user_id,),
+                            )
+                        row = cur.fetchone()
+                        return dict(row) if row else None
+
+            return await asyncio.to_thread(_op)
+        except Exception as e:
+            logger.warning(f"Could not fetch latest turn state (non-fatal): {e}")
+            return None
 
     async def update_user_strategy(self, user_id: str, strategy_mode: str, outcome_score: float) -> None:
         if not self.enabled or not user_id or user_id == "default_user":
@@ -566,22 +842,35 @@ class PostgresMemoryManager:
         await asyncio.to_thread(_op)
 
     async def build_memory_context(self, user_id: str, session_id: Optional[str], query: str) -> Dict[str, Any]:
-        """Gather unified context across Session, Semantic, Episodic, and Procedural tiers."""
+        """Gather unified context across Session, Semantic, Episodic, Procedural, and last-turn state."""
         if not self.enabled or not user_id or user_id == "default_user":
-            return {"history": [], "facts": [], "episodes": [], "strategies": []}
+            return {"history": [], "facts": [], "episodes": [], "strategies": [], "previous_turn": None}
 
-        history, facts, episodes, strategies = await asyncio.gather(
-            self.get_recent_messages(user_id=user_id, session_id=session_id, limit=10),
-            self.retrieve_relevant_facts(user_id=user_id, query=query, limit=4),
-            self.retrieve_relevant_episodes(user_id=user_id, query=query, limit=2),
-            self.get_preferred_strategies(user_id=user_id, limit=2),
-        )
-        return {
-            "history": history,
-            "facts": facts,
-            "episodes": episodes,
-            "strategies": strategies,
-        }
+        try:
+            history, facts, episodes, strategies, previous_turn = await asyncio.gather(
+                self.get_recent_messages(user_id=user_id, session_id=session_id, limit=10),
+                self.retrieve_relevant_facts(user_id=user_id, query=query, limit=4),
+                self.retrieve_relevant_episodes(user_id=user_id, query=query, limit=2),
+                self.get_preferred_strategies(user_id=user_id, limit=2),
+                self.get_latest_turn_state(user_id=user_id, session_id=session_id),
+            )
+            return {
+                "history": history,
+                "facts": facts,
+                "episodes": episodes,
+                "strategies": strategies,
+                "previous_turn": previous_turn,
+            }
+        except Exception as e:
+            logger.warning(f"Unified memory retrieval failed (degrading gracefully): {e}")
+            return {
+                "history": [],
+                "facts": [],
+                "episodes": [],
+                "strategies": [],
+                "previous_turn": None,
+                "memory_degraded": True,
+            }
 
 
 _memory_manager_singleton: Optional[PostgresMemoryManager] = None

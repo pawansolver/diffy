@@ -7,7 +7,7 @@ import uvicorn
 from starlette.routing import Route
 from starlette.responses import HTMLResponse
 
-from main import SkillsProviderServer, build_http_app
+from main import SkillsProviderServer, build_http_app, require_mcp_api_key
 
 # Initialize FastMCP Skills Server & Unified Agent API
 server_instance = SkillsProviderServer("skills.settings.json")
@@ -64,5 +64,6 @@ async def index_endpoint(request):
 app.router.routes.insert(len(app.router.routes) - 1, Route("/", index_endpoint, methods=["GET"]))
 
 if __name__ == "__main__":
+    require_mcp_api_key()
     port = int(os.environ.get("PORT", 7860))
     uvicorn.run(app, host="0.0.0.0", port=port)
