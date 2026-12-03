@@ -24,6 +24,11 @@ from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional
 import httpx
 from langgraph.graph import END, START, StateGraph
 
+from agent.companion import (
+    compose_proactive_checkin,
+    detect_longitudinal_patterns,
+    extract_relationship_events,
+)
 from memory.pg_memory import PostgresMemoryManager, get_memory_manager
 from router.analyzer import ProblemAnalyzer
 from router.registry import get_skill_registry
@@ -508,6 +513,35 @@ class AgentOrchestrator:
         strategies = memory_ctx.get("strategies") or []
         if strategies:
             mem_lines.append("Effective Approaches for this User: " + ", ".join(s["strategy_mode"] for s in strategies))
+
+        timelines = memory_ctx.get("relationship_timelines") or {}
+        if timelines:
+            timeline_parts = []
+            for person_key, events in timelines.items():
+                chronology = " -> ".join(
+                    f"[{str(ev.get('occurred_at') or '')[:10]} ({ev.get('sentiment', 'neutral')})] {ev.get('event_summary', '')}"
+                    for ev in events
+                )
+                if chronology:
+                    timeline_parts.append(f"  * {person_key}: {chronology}")
+            if timeline_parts:
+                mem_lines.append(
+                    "RELATIONSHIP TIMELINE (Remember the evolving story over time, not only the last line):\n"
+                    + "\n".join(timeline_parts)
+                )
+
+        patterns = memory_ctx.get("patterns") or []
+        if patterns:
+            pattern_lines = "\n".join(
+                f"  * {p.get('summary', '')} (confidence={p.get('confidence', 0.7)})"
+                for p in patterns
+                if p.get("summary")
+            )
+            if pattern_lines:
+                mem_lines.append(
+                    "OBSERVED LONGITUDINAL PATTERNS (Mention gently only if helpful & relevant):\n" + pattern_lines
+                )
+
         if mem_lines:
             sections.append("UNIFIED USER MEMORY:\n" + "\n".join(mem_lines))
 
@@ -1305,7 +1339,122 @@ class AgentOrchestrator:
             ),
             self.memory.mark_session_closed(session_id=session_id, user_id=user_id),
         )
+        try:
+            await self.refresh_user_patterns(user_id)
+        except Exception as exc:
+            logger.warning(f"Pattern refresh after session close failed (non-fatal): {exc}")
         return {"status": "closed", "episode_written": True, "summary": summary, "emotion_trend": emotion_trend}
+
+    async def refresh_user_patterns(self, user_id: str) -> List[Dict[str, Any]]:
+        """Analyze durable relationship timelines and turn history to persist factual patterns."""
+        if not self.memory.enabled or not user_id or user_id in ("anonymous", "default_user"):
+            return []
+        tz_offset = int(os.getenv("DIFFY_USER_TZ_OFFSET_MINUTES", "330"))
+        rel_events, turn_states = await asyncio.gather(
+            self.memory.get_relationship_events(user_id=user_id, limit=60),
+            self.memory.get_recent_turn_states(user_id=user_id, limit=50),
+        )
+        patterns = detect_longitudinal_patterns(rel_events, turn_states, tz_offset_minutes=tz_offset)
+        for pat in patterns[:8]:
+            await self.memory.upsert_user_pattern(
+                user_id=user_id,
+                pattern_key=pat["pattern_key"],
+                pattern_type=pat["pattern_type"],
+                person_key=pat.get("person_key", ""),
+                summary=pat["summary"],
+                occurrence_count=pat.get("occurrence_count", 1),
+                evidence_dates=pat.get("evidence_dates", []),
+                confidence=pat.get("confidence", 0.7),
+            )
+        return patterns
+
+    async def reap_idle_sessions(self, idle_seconds: Optional[int] = None) -> Dict[str, Any]:
+        """Auto-close & summarize app/speaker sessions silent longer than idle_seconds (default 30 min)."""
+        if not self.memory.enabled:
+            return {"status": "skipped", "reason": "memory_disabled", "closed_count": 0, "session_ids": []}
+        timeout_sec = int(idle_seconds if idle_seconds is not None else os.getenv("DIFFY_IDLE_SESSION_TIMEOUT_SECONDS", "1800"))
+        stale = await self.memory.find_idle_open_sessions(idle_seconds=timeout_sec, limit=50)
+        closed_ids: List[str] = []
+        for row in stale:
+            sid = row.get("session_id")
+            uid = row.get("user_id")
+            if not sid or not uid:
+                continue
+            try:
+                await self.summarize_and_close_session(user_id=uid, session_id=sid)
+                closed_ids.append(sid)
+            except Exception as exc:
+                logger.warning(f"Idle session auto-close failed for [{sid}]: {exc}")
+        if closed_ids:
+            logger.info(f"Auto-closed {len(closed_ids)} idle session(s) after {timeout_sec}s silence: {closed_ids}")
+        return {"status": "ok", "idle_seconds": timeout_sec, "closed_count": len(closed_ids), "session_ids": closed_ids}
+
+    async def evaluate_and_queue_proactive_checkins(
+        self,
+        *,
+        target_user_id: Optional[str] = None,
+        target_channel: str = "all",
+        force: bool = False,
+    ) -> Dict[str, Any]:
+        """Generate context-aware proactive check-ins during evening window (or on demand)."""
+        if not self.memory.enabled:
+            return {"status": "skipped", "queued": 0, "checkins": []}
+        if not force and os.getenv("DIFFY_PROACTIVE_ENABLED", "true").lower() != "true":
+            return {"status": "disabled", "queued": 0, "checkins": []}
+
+        from datetime import datetime, timedelta, timezone
+
+        tz_offset = int(os.getenv("DIFFY_USER_TZ_OFFSET_MINUTES", "330"))
+        now_local = datetime.now(timezone(timedelta(minutes=tz_offset)))
+        win_start = int(os.getenv("DIFFY_PROACTIVE_WINDOW_START", "18"))
+        win_end = int(os.getenv("DIFFY_PROACTIVE_WINDOW_END", "22"))
+        if not force and not (win_start <= now_local.hour < win_end):
+            return {"status": "outside_window", "hour_local": now_local.hour, "queued": 0, "checkins": []}
+
+        inactive_min_h = float(os.getenv("DIFFY_PROACTIVE_MIN_INACTIVE_HOURS", "2.0"))
+        cooldown_h = float(os.getenv("DIFFY_PROACTIVE_COOLDOWN_HOURS", "12.0"))
+
+        if target_user_id:
+            candidates = [{"user_id": target_user_id}]
+        else:
+            candidates = await self.memory.list_proactive_candidate_users(
+                inactive_min_hours=inactive_min_h,
+                cooldown_hours=cooldown_h,
+                limit=25,
+            )
+
+        queued: List[Dict[str, Any]] = []
+        for cand in candidates:
+            uid = (cand.get("user_id") or "").strip()
+            if not uid or uid in ("anonymous", "default_user"):
+                continue
+            try:
+                facts, episodes, rel_events, patterns = await asyncio.gather(
+                    self.memory.retrieve_relevant_facts(uid, "user profile name preference", limit=5),
+                    self.memory.retrieve_relevant_episodes(uid, "recent day feelings", limit=2),
+                    self.memory.get_relationship_events(uid, limit=5),
+                    self.memory.get_user_patterns(uid, limit=3),
+                )
+                ctype, msg, reason = compose_proactive_checkin(
+                    facts=facts,
+                    episodes=episodes,
+                    relationship_events=rel_events,
+                    patterns=patterns,
+                    hour_local=now_local.hour,
+                )
+                created = await self.memory.create_proactive_checkin(
+                    user_id=uid,
+                    message=msg,
+                    checkin_type=ctype,
+                    reason=reason,
+                    target_channel=target_channel,
+                )
+                if created:
+                    queued.append(created)
+            except Exception as exc:
+                logger.warning(f"Failed queuing proactive check-in for [{uid}]: {exc}")
+
+        return {"status": "ok", "queued": len(queued), "checkins": queued}
 
     async def _llm_extract_facts(self, user_text: str) -> List[Tuple[str, str, str]]:
         """Optional LLM/Mem0-aligned structured fact extractor capturing goals, relationships, and triggers."""
@@ -1370,6 +1519,21 @@ class AgentOrchestrator:
 
                 for fact_key, fact_val, category in extracted:
                     tasks.append(self.memory.store_fact(user_id, fact_key, fact_val, category=category, consent=True))
+
+                if safety_status != "crisis_lockout":
+                    for rel_ev in extract_relationship_events(user_text):
+                        tasks.append(
+                            self.memory.append_relationship_event(
+                                user_id=user_id,
+                                person_key=rel_ev.person_key,
+                                person_label=rel_ev.person_label,
+                                sentiment=rel_ev.sentiment,
+                                event_summary=rel_ev.event_summary,
+                                session_id=session_id,
+                                channel=channel,
+                                consent=True,
+                            )
+                        )
 
                 # Score prior turn's skill strategy based on observed next-turn state/feedback
                 for skill_id, outcome_score in _compute_strategy_outcomes(previous_turn, analysis_dict, user_text):

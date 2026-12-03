@@ -342,6 +342,52 @@ class PostgresMemoryManager:
                 last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             );
             """,
+            """
+            CREATE TABLE IF NOT EXISTS diffy_agent.relationship_events (
+                id BIGSERIAL PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                person_key TEXT NOT NULL,
+                person_label TEXT NOT NULL,
+                sentiment TEXT NOT NULL DEFAULT 'neutral',
+                event_summary TEXT NOT NULL,
+                session_id TEXT,
+                channel TEXT NOT NULL DEFAULT 'app',
+                embedding vector(384),
+                occurred_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_diffy_rel_events_user_person ON diffy_agent.relationship_events (user_id, person_key, occurred_at DESC);",
+            """
+            CREATE TABLE IF NOT EXISTS diffy_agent.user_patterns (
+                id BIGSERIAL PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                pattern_key TEXT NOT NULL,
+                pattern_type TEXT NOT NULL,
+                person_key TEXT NOT NULL DEFAULT '',
+                summary TEXT NOT NULL,
+                occurrence_count INTEGER NOT NULL DEFAULT 1,
+                evidence_dates JSONB NOT NULL DEFAULT '[]'::jsonb,
+                confidence DOUBLE PRECISION NOT NULL DEFAULT 0.6,
+                last_detected_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                UNIQUE (user_id, pattern_key)
+            );
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_diffy_patterns_user ON diffy_agent.user_patterns (user_id, confidence DESC, last_detected_at DESC);",
+            """
+            CREATE TABLE IF NOT EXISTS diffy_agent.proactive_checkins (
+                id BIGSERIAL PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                target_channel TEXT NOT NULL DEFAULT 'all',
+                checkin_type TEXT NOT NULL DEFAULT 'evening_reflection',
+                message TEXT NOT NULL,
+                reason TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'pending',
+                scheduled_for TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                delivered_at TIMESTAMPTZ,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_diffy_checkins_user_status ON diffy_agent.proactive_checkins (user_id, status, scheduled_for DESC);",
         ]
 
         with self._connect() as conn:
@@ -452,9 +498,11 @@ class PostgresMemoryManager:
                 with conn.cursor() as cur:
                     cur.execute(
                         """
-                        INSERT INTO diffy_agent.sessions (session_id, user_id, channel, updated_at)
-                        VALUES (%s, %s, %s, NOW())
-                        ON CONFLICT (session_id) DO UPDATE SET updated_at = NOW();
+                        INSERT INTO diffy_agent.sessions (session_id, user_id, channel, updated_at, metadata)
+                        VALUES (%s, %s, %s, NOW(), jsonb_build_object('closed', FALSE))
+                        ON CONFLICT (session_id) DO UPDATE SET
+                            updated_at = NOW(),
+                            metadata = COALESCE(diffy_agent.sessions.metadata, '{}'::jsonb) || jsonb_build_object('closed', FALSE);
                         """,
                         (session_id, user_id, channel),
                     )
@@ -694,6 +742,423 @@ class PostgresMemoryManager:
 
         await asyncio.to_thread(_op)
 
+    async def find_idle_open_sessions(self, idle_seconds: int = 1800, limit: int = 50) -> List[Dict[str, Any]]:
+        """Find unclosed sessions across app/speaker channels silent longer than idle_seconds."""
+        if not self.enabled:
+            return []
+        await self.ensure_schema()
+        cutoff = max(1, int(idle_seconds))
+
+        def _op() -> List[Dict[str, Any]]:
+            with self._connect() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT s.session_id, s.user_id, s.channel, s.updated_at
+                        FROM diffy_agent.sessions s
+                        WHERE s.user_id NOT IN ('anonymous', 'default_user')
+                          AND COALESCE((s.metadata->>'closed')::boolean, FALSE) = FALSE
+                          AND s.updated_at < NOW() - (%s * INTERVAL '1 second')
+                          AND EXISTS (
+                              SELECT 1 FROM diffy_agent.messages m
+                              WHERE m.session_id = s.session_id AND m.user_id = s.user_id
+                          )
+                        ORDER BY s.updated_at ASC
+                        LIMIT %s;
+                        """,
+                        (cutoff, limit),
+                    )
+                    return [dict(r) for r in cur.fetchall()]
+
+        return await asyncio.to_thread(_op)
+
+    # ── Longitudinal Relationship Timeline (People Over Time) ─────────────
+
+    async def append_relationship_event(
+        self,
+        user_id: str,
+        person_key: str,
+        person_label: str,
+        sentiment: str,
+        event_summary: str,
+        session_id: Optional[str] = None,
+        channel: str = "app",
+        consent: bool = True,
+    ) -> bool:
+        """Append a chronological relationship event without overwriting prior history."""
+        if not self.enabled or not user_id or user_id in ("anonymous", "default_user") or not consent:
+            return False
+        clean_summary = (event_summary or "").strip()
+        if not clean_summary:
+            return False
+        if _SENSITIVE_DISCLOSURE_PATTERN.search(f"{person_key} {clean_summary}"):
+            logger.warning("Skipped storing sensitive disclosure in relationship timeline for user privacy.")
+            return False
+
+        await self.ensure_schema()
+        vec = _vector_literal(await compute_embedding_async(f"{person_label} ({sentiment}): {clean_summary}"))
+
+        def _op() -> bool:
+            with self._connect() as conn:
+                with conn.cursor() as cur:
+                    if session_id:
+                        cur.execute(
+                            """
+                            SELECT event_summary FROM diffy_agent.relationship_events
+                            WHERE user_id = %s AND person_key = %s AND session_id = %s
+                            ORDER BY id DESC LIMIT 1;
+                            """,
+                            (user_id, person_key, session_id),
+                        )
+                        prev = cur.fetchone()
+                        if prev and prev.get("event_summary") == clean_summary[:240]:
+                            return False
+
+                    cur.execute(
+                        """
+                        INSERT INTO diffy_agent.relationship_events
+                            (user_id, person_key, person_label, sentiment, event_summary, session_id, channel, embedding)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s::vector);
+                        """,
+                        (
+                            user_id,
+                            person_key[:40],
+                            person_label[:60],
+                            sentiment[:32],
+                            clean_summary[:240],
+                            session_id,
+                            channel[:32],
+                            vec,
+                        ),
+                    )
+                conn.commit()
+                return True
+
+        return await asyncio.to_thread(_op)
+
+    async def get_relationship_events(
+        self,
+        user_id: str,
+        person_key: Optional[str] = None,
+        limit: int = 50,
+    ) -> List[Dict[str, Any]]:
+        """Retrieve stored relationship timeline events ordered newest-first."""
+        if not self.enabled or not user_id or user_id in ("anonymous", "default_user"):
+            return []
+        await self.ensure_schema()
+
+        def _op() -> List[Dict[str, Any]]:
+            with self._connect() as conn:
+                with conn.cursor() as cur:
+                    if person_key:
+                        cur.execute(
+                            """
+                            SELECT id, person_key, person_label, sentiment, event_summary, session_id, channel, occurred_at
+                            FROM diffy_agent.relationship_events
+                            WHERE user_id = %s AND person_key = %s
+                            ORDER BY occurred_at DESC, id DESC
+                            LIMIT %s;
+                            """,
+                            (user_id, person_key, limit),
+                        )
+                    else:
+                        cur.execute(
+                            """
+                            SELECT id, person_key, person_label, sentiment, event_summary, session_id, channel, occurred_at
+                            FROM diffy_agent.relationship_events
+                            WHERE user_id = %s
+                            ORDER BY occurred_at DESC, id DESC
+                            LIMIT %s;
+                            """,
+                            (user_id, limit),
+                        )
+                    return [dict(r) for r in cur.fetchall()]
+
+        return await asyncio.to_thread(_op)
+
+    async def retrieve_relationship_timelines(
+        self,
+        user_id: str,
+        query: str,
+        max_persons: int = 3,
+        events_per_person: int = 5,
+    ) -> Dict[str, List[Dict[str, Any]]]:
+        """Fetch chronological relationship timelines grouped per person."""
+        if not self.enabled or not user_id or user_id in ("anonymous", "default_user"):
+            return {}
+        await self.ensure_schema()
+        vec = _vector_literal(await compute_embedding_async(query or "relationship"))
+
+        def _op() -> Dict[str, List[Dict[str, Any]]]:
+            with self._connect() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT DISTINCT ON (person_key) person_key
+                        FROM diffy_agent.relationship_events
+                        WHERE user_id = %s
+                        ORDER BY person_key, embedding <=> %s::vector ASC;
+                        """,
+                        (user_id, vec),
+                    )
+                    candidate_keys = [r["person_key"] for r in cur.fetchall()][:max_persons]
+                    timelines: Dict[str, List[Dict[str, Any]]] = {}
+                    for pk in candidate_keys:
+                        cur.execute(
+                            """
+                            SELECT person_key, person_label, sentiment, event_summary, occurred_at
+                            FROM diffy_agent.relationship_events
+                            WHERE user_id = %s AND person_key = %s
+                            ORDER BY occurred_at DESC, id DESC
+                            LIMIT %s;
+                            """,
+                            (user_id, pk, events_per_person),
+                        )
+                        rows = [dict(r) for r in cur.fetchall()]
+                        rows.reverse()
+                        if rows:
+                            timelines[pk] = rows
+                    return timelines
+
+        return await asyncio.to_thread(_op)
+
+    # ── Longitudinal Pattern Storage ──────────────────────────────────────
+
+    async def get_recent_turn_states(self, user_id: str, limit: int = 40) -> List[Dict[str, Any]]:
+        if not self.enabled or not user_id or user_id in ("anonymous", "default_user"):
+            return []
+        await self.ensure_schema()
+
+        def _op() -> List[Dict[str, Any]]:
+            with self._connect() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT session_id, channel, analysis_json, routed_skills_json, safety_status, created_at
+                        FROM diffy_agent.turn_states
+                        WHERE user_id = %s
+                        ORDER BY created_at DESC, id DESC
+                        LIMIT %s;
+                        """,
+                        (user_id, limit),
+                    )
+                    return [dict(r) for r in cur.fetchall()]
+
+        return await asyncio.to_thread(_op)
+
+    async def upsert_user_pattern(
+        self,
+        user_id: str,
+        pattern_key: str,
+        pattern_type: str,
+        person_key: str,
+        summary: str,
+        occurrence_count: int,
+        evidence_dates: List[str],
+        confidence: float,
+    ) -> None:
+        if not self.enabled or not user_id or user_id in ("anonymous", "default_user") or not summary.strip():
+            return
+        if _SENSITIVE_DISCLOSURE_PATTERN.search(summary):
+            return
+        await self.ensure_schema()
+
+        def _op():
+            with self._connect() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO diffy_agent.user_patterns
+                            (user_id, pattern_key, pattern_type, person_key, summary, occurrence_count, evidence_dates, confidence, last_detected_at)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s, NOW())
+                        ON CONFLICT (user_id, pattern_key) DO UPDATE SET
+                            pattern_type = EXCLUDED.pattern_type,
+                            person_key = EXCLUDED.person_key,
+                            summary = EXCLUDED.summary,
+                            occurrence_count = EXCLUDED.occurrence_count,
+                            evidence_dates = EXCLUDED.evidence_dates,
+                            confidence = EXCLUDED.confidence,
+                            last_detected_at = NOW();
+                        """,
+                        (
+                            user_id,
+                            pattern_key[:80],
+                            pattern_type[:48],
+                            person_key[:40],
+                            summary.strip()[:300],
+                            int(occurrence_count),
+                            json.dumps(evidence_dates),
+                            float(confidence),
+                        ),
+                    )
+                conn.commit()
+
+        await asyncio.to_thread(_op)
+
+    async def get_user_patterns(self, user_id: str, limit: int = 5) -> List[Dict[str, Any]]:
+        if not self.enabled or not user_id or user_id in ("anonymous", "default_user"):
+            return []
+        await self.ensure_schema()
+
+        def _op() -> List[Dict[str, Any]]:
+            with self._connect() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT pattern_key, pattern_type, person_key, summary, occurrence_count, evidence_dates, confidence, last_detected_at
+                        FROM diffy_agent.user_patterns
+                        WHERE user_id = %s
+                        ORDER BY confidence DESC, last_detected_at DESC
+                        LIMIT %s;
+                        """,
+                        (user_id, limit),
+                    )
+                    return [dict(r) for r in cur.fetchall()]
+
+        return await asyncio.to_thread(_op)
+
+    # ── Proactive Check-Ins ───────────────────────────────────────────────
+
+    async def list_proactive_candidate_users(
+        self,
+        inactive_min_hours: float = 2.0,
+        inactive_max_days: int = 7,
+        cooldown_hours: float = 12.0,
+        limit: int = 25,
+    ) -> List[Dict[str, Any]]:
+        """Find non-anonymous active users eligible for a gentle proactive check-in."""
+        if not self.enabled:
+            return []
+        await self.ensure_schema()
+        min_sec = max(60, int(inactive_min_hours * 3600))
+        max_sec = max(min_sec + 60, int(inactive_max_days * 86400))
+        cooldown_sec = max(300, int(cooldown_hours * 3600))
+
+        def _op() -> List[Dict[str, Any]]:
+            with self._connect() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT user_id, MAX(updated_at) AS last_active_at
+                        FROM diffy_agent.sessions
+                        WHERE user_id NOT IN ('anonymous', 'default_user')
+                        GROUP BY user_id
+                        HAVING MAX(updated_at) < NOW() - (%s * INTERVAL '1 second')
+                           AND MAX(updated_at) > NOW() - (%s * INTERVAL '1 second')
+                           AND NOT EXISTS (
+                               SELECT 1 FROM diffy_agent.proactive_checkins pc
+                               WHERE pc.user_id = diffy_agent.sessions.user_id
+                                 AND pc.created_at > NOW() - (%s * INTERVAL '1 second')
+                           )
+                        ORDER BY MAX(updated_at) DESC
+                        LIMIT %s;
+                        """,
+                        (min_sec, max_sec, cooldown_sec, limit),
+                    )
+                    return [dict(r) for r in cur.fetchall()]
+
+        return await asyncio.to_thread(_op)
+
+    async def create_proactive_checkin(
+        self,
+        user_id: str,
+        message: str,
+        checkin_type: str = "evening_reflection",
+        reason: str = "",
+        target_channel: str = "all",
+    ) -> Optional[Dict[str, Any]]:
+        if not self.enabled or not user_id or user_id in ("anonymous", "default_user") or not message.strip():
+            return None
+        await self.ensure_schema()
+
+        def _op() -> Dict[str, Any]:
+            with self._connect() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO diffy_agent.proactive_checkins
+                            (user_id, target_channel, checkin_type, message, reason, status)
+                        VALUES (%s, %s, %s, %s, %s, 'pending')
+                        RETURNING id, user_id, target_channel, checkin_type, message, reason, status, scheduled_for, created_at;
+                        """,
+                        (user_id, target_channel[:24], checkin_type[:48], message.strip()[:500], reason[:200]),
+                    )
+                    row = cur.fetchone()
+                conn.commit()
+                return dict(row) if row else {}
+
+        return await asyncio.to_thread(_op)
+
+    async def get_pending_checkins(self, user_id: str, channel: Optional[str] = None, limit: int = 3) -> List[Dict[str, Any]]:
+        if not self.enabled or not user_id or user_id in ("anonymous", "default_user"):
+            return []
+        await self.ensure_schema()
+
+        def _op() -> List[Dict[str, Any]]:
+            with self._connect() as conn:
+                with conn.cursor() as cur:
+                    if channel:
+                        cur.execute(
+                            """
+                            SELECT id, user_id, target_channel, checkin_type, message, reason, status, scheduled_for, created_at
+                            FROM diffy_agent.proactive_checkins
+                            WHERE user_id = %s AND status = 'pending'
+                              AND target_channel IN ('all', %s)
+                              AND scheduled_for <= NOW()
+                            ORDER BY scheduled_for ASC, id ASC
+                            LIMIT %s;
+                            """,
+                            (user_id, channel, limit),
+                        )
+                    else:
+                        cur.execute(
+                            """
+                            SELECT id, user_id, target_channel, checkin_type, message, reason, status, scheduled_for, created_at
+                            FROM diffy_agent.proactive_checkins
+                            WHERE user_id = %s AND status = 'pending'
+                              AND scheduled_for <= NOW()
+                            ORDER BY scheduled_for ASC, id ASC
+                            LIMIT %s;
+                            """,
+                            (user_id, limit),
+                        )
+                    return [dict(r) for r in cur.fetchall()]
+
+        return await asyncio.to_thread(_op)
+
+    async def mark_checkin_delivered(
+        self,
+        checkin_id: int,
+        user_id: str,
+        session_id: Optional[str] = None,
+        channel: str = "app",
+    ) -> Optional[Dict[str, Any]]:
+        if not self.enabled or not user_id or user_id in ("anonymous", "default_user"):
+            return None
+        await self.ensure_schema()
+
+        def _op() -> Optional[Dict[str, Any]]:
+            with self._connect() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        UPDATE diffy_agent.proactive_checkins
+                        SET status = 'delivered', delivered_at = NOW()
+                        WHERE id = %s AND user_id = %s
+                        RETURNING id, user_id, target_channel, checkin_type, message, reason, status, delivered_at;
+                        """,
+                        (int(checkin_id), user_id),
+                    )
+                    row = cur.fetchone()
+                conn.commit()
+                return dict(row) if row else None
+
+        delivered = await asyncio.to_thread(_op)
+        if delivered and delivered.get("message"):
+            target_sid = (session_id or "").strip() or f"{user_id}:{channel}"
+            await self.append_message(target_sid, user_id, channel, "assistant", delivered["message"])
+        return delivered
+
     async def retrieve_relevant_episodes(self, user_id: str, query: str, limit: int = 3) -> List[Dict[str, Any]]:
         if not self.enabled or not user_id or user_id == "default_user":
             return []
@@ -842,17 +1307,28 @@ class PostgresMemoryManager:
         await asyncio.to_thread(_op)
 
     async def build_memory_context(self, user_id: str, session_id: Optional[str], query: str) -> Dict[str, Any]:
-        """Gather unified context across Session, Semantic, Episodic, Procedural, and last-turn state."""
+        """Gather unified context across Session, Semantic, Episodic, Procedural, Timelines, and Patterns."""
+        empty = {
+            "history": [],
+            "facts": [],
+            "episodes": [],
+            "strategies": [],
+            "previous_turn": None,
+            "relationship_timelines": {},
+            "patterns": [],
+        }
         if not self.enabled or not user_id or user_id == "default_user":
-            return {"history": [], "facts": [], "episodes": [], "strategies": [], "previous_turn": None}
+            return empty
 
         try:
-            history, facts, episodes, strategies, previous_turn = await asyncio.gather(
+            history, facts, episodes, strategies, previous_turn, relationship_timelines, patterns = await asyncio.gather(
                 self.get_recent_messages(user_id=user_id, session_id=session_id, limit=10),
                 self.retrieve_relevant_facts(user_id=user_id, query=query, limit=4),
                 self.retrieve_relevant_episodes(user_id=user_id, query=query, limit=2),
                 self.get_preferred_strategies(user_id=user_id, limit=2),
                 self.get_latest_turn_state(user_id=user_id, session_id=session_id),
+                self.retrieve_relationship_timelines(user_id=user_id, query=query, max_persons=3, events_per_person=5),
+                self.get_user_patterns(user_id=user_id, limit=4),
             )
             return {
                 "history": history,
@@ -860,17 +1336,12 @@ class PostgresMemoryManager:
                 "episodes": episodes,
                 "strategies": strategies,
                 "previous_turn": previous_turn,
+                "relationship_timelines": relationship_timelines,
+                "patterns": patterns,
             }
         except Exception as e:
             logger.warning(f"Unified memory retrieval failed (degrading gracefully): {e}")
-            return {
-                "history": [],
-                "facts": [],
-                "episodes": [],
-                "strategies": [],
-                "previous_turn": None,
-                "memory_degraded": True,
-            }
+            return {**empty, "memory_degraded": True}
 
 
 _memory_manager_singleton: Optional[PostgresMemoryManager] = None

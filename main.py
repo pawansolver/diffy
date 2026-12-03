@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 import uuid
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -61,10 +62,18 @@ class ApiKeyMiddleware(BaseHTTPMiddleware):
                 status_code=503,
             )
 
-        # Allow per-device paired tokens (`fluai_dev_...`) only on chat/models Agent API endpoints
+        # Allow per-device paired tokens (`fluai_dev_...`) on user/device gateway endpoints
         device_token = request.headers.get("x-device-token", "").strip()
         authorization = request.headers.get("authorization", "")
-        if request.url.path in ("/v1/chat/completions", "/v1/models") and (
+        if request.url.path in (
+            "/v1/chat/completions",
+            "/v1/models",
+            "/v1/sessions/close",
+            "/v1/checkins/pending",
+            "/v1/checkins/deliver",
+            "/v1/patterns",
+            "/v1/timelines",
+        ) and (
             device_token.startswith("fluai_dev_")
             or authorization.startswith("Bearer fluai_dev_")
         ):
@@ -550,24 +559,30 @@ def build_http_app(server_instance: SkillsProviderServer):
             )
         return JSONResponse({"object": "list", "data": model_entries})
 
+    async def _resolve_request_context(request: Request, payload: Optional[Dict[str, Any]] = None) -> tuple[str, str, str, Optional[Dict[str, Any]]]:
+        """Resolve canonical (user_id, session_id, channel, resolved_device) and validate fluai_dev_ tokens."""
+        resolved_device = None
+        dev_token = request.headers.get("x-device-token", "").strip()
+        auth_hdr = request.headers.get("authorization", "").strip()
+        if not dev_token and auth_hdr.startswith("Bearer fluai_dev_"):
+            dev_token = auth_hdr[7:].strip()
+        if dev_token:
+            resolved_device = await mem.resolve_device_user(dev_token)
+            if not resolved_device:
+                raise PermissionError("Invalid or revoked device token")
+        uid, sid, ch = _resolve_request_identity(request, payload or {}, resolved_device=resolved_device)
+        return uid, sid, ch, resolved_device
+
     async def v1_chat_completions_endpoint(request: Request):
         try:
             payload = await request.json()
         except Exception:
             return JSONResponse({"error": {"message": "Invalid JSON body"}}, status_code=400)
 
-        resolved_device = None
-        dev_token = request.headers.get("x-device-token", "").strip()
-        auth_hdr = request.headers.get("authorization", "").strip()
-        if not dev_token and auth_hdr.startswith("Bearer fluai_dev_"):
-            dev_token = auth_hdr[7:].strip()
-
-        if dev_token:
-            resolved_device = await mem.resolve_device_user(dev_token)
-            if not resolved_device:
-                return JSONResponse({"error": {"message": "Invalid or revoked device token"}}, status_code=401)
-
-        user_id, session_id, channel = _resolve_request_identity(request, payload, resolved_device=resolved_device)
+        try:
+            user_id, session_id, channel, _ = await _resolve_request_context(request, payload)
+        except PermissionError as err:
+            return JSONResponse({"error": {"message": str(err)}}, status_code=401)
 
         if payload.get("stream"):
             async def sse_gen():
@@ -596,17 +611,11 @@ def build_http_app(server_instance: SkillsProviderServer):
         except Exception:
             payload = {}
 
-        resolved_device = None
-        dev_token = request.headers.get("x-device-token", "").strip()
-        auth_hdr = request.headers.get("authorization", "").strip()
-        if not dev_token and auth_hdr.startswith("Bearer fluai_dev_"):
-            dev_token = auth_hdr[7:].strip()
-        if dev_token:
-            resolved_device = await mem.resolve_device_user(dev_token)
-            if not resolved_device:
-                return JSONResponse({"error": {"message": "Invalid or revoked device token"}}, status_code=401)
+        try:
+            user_id, session_id, _, _ = await _resolve_request_context(request, payload)
+        except PermissionError as err:
+            return JSONResponse({"error": {"message": str(err)}}, status_code=401)
 
-        user_id, session_id, _ = _resolve_request_identity(request, payload, resolved_device=resolved_device)
         target_sid = str(payload.get("session_id") or session_id).strip()
         run_bg = bool(payload.get("background", True))
         if run_bg:
@@ -614,6 +623,88 @@ def build_http_app(server_instance: SkillsProviderServer):
             return JSONResponse({"status": "scheduled", "user_id": user_id, "session_id": target_sid}, status_code=202)
         summary_res = await orchestrator.summarize_and_close_session(user_id=user_id, session_id=target_sid)
         return JSONResponse({"user_id": user_id, "session_id": target_sid, **summary_res})
+
+    async def v1_sessions_reap_idle_endpoint(request: Request):
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        idle_sec = payload.get("idle_seconds") or request.query_params.get("idle_seconds")
+        res = await orchestrator.reap_idle_sessions(idle_seconds=int(idle_sec) if idle_sec else None)
+        return JSONResponse(res)
+
+    async def v1_timelines_endpoint(request: Request):
+        try:
+            user_id, _, _, _ = await _resolve_request_context(request)
+        except PermissionError as err:
+            return JSONResponse({"error": {"message": str(err)}}, status_code=401)
+        person_key = (request.query_params.get("person") or "").strip().lower() or None
+        events = await mem.get_relationship_events(user_id=user_id, person_key=person_key, limit=50)
+        return JSONResponse({"user_id": user_id, "events": events}, status_code=200)
+
+    async def v1_patterns_endpoint(request: Request):
+        try:
+            user_id, _, _, _ = await _resolve_request_context(request)
+        except PermissionError as err:
+            return JSONResponse({"error": {"message": str(err)}}, status_code=401)
+        if request.query_params.get("refresh", "").lower() == "true":
+            await orchestrator.refresh_user_patterns(user_id)
+        patterns = await mem.get_user_patterns(user_id=user_id, limit=10)
+        return JSONResponse({"user_id": user_id, "patterns": patterns})
+
+    async def v1_checkins_pending_endpoint(request: Request):
+        try:
+            user_id, session_id, channel, _ = await _resolve_request_context(request)
+        except PermissionError as err:
+            return JSONResponse({"error": {"message": str(err)}}, status_code=401)
+        req_channel = (request.query_params.get("channel") or channel or "").strip() or None
+        pending = await mem.get_pending_checkins(user_id=user_id, channel=req_channel, limit=3)
+        if pending and request.query_params.get("deliver", "").lower() == "true":
+            first = pending[0]
+            await mem.mark_checkin_delivered(
+                checkin_id=first["id"],
+                user_id=user_id,
+                session_id=session_id,
+                channel=req_channel or "app",
+            )
+        return JSONResponse({"user_id": user_id, "pending": pending})
+
+    async def v1_checkins_deliver_endpoint(request: Request):
+        try:
+            payload = await request.json()
+        except Exception:
+            return JSONResponse({"error": "Invalid JSON body"}, status_code=400)
+        try:
+            user_id, session_id, channel, _ = await _resolve_request_context(request, payload)
+        except PermissionError as err:
+            return JSONResponse({"error": {"message": str(err)}}, status_code=401)
+        checkin_id = payload.get("checkin_id")
+        if checkin_id is None:
+            return JSONResponse({"error": "checkin_id required"}, status_code=400)
+        delivered = await mem.mark_checkin_delivered(
+            checkin_id=int(checkin_id),
+            user_id=user_id,
+            session_id=str(payload.get("session_id") or session_id),
+            channel=str(payload.get("channel") or channel or "app"),
+        )
+        if not delivered:
+            return JSONResponse({"error": "Check-in not found"}, status_code=404)
+        return JSONResponse({"status": "delivered", "checkin": delivered})
+
+    async def v1_checkins_evaluate_endpoint(request: Request):
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        target_uid = (payload.get("user_id") or request.headers.get("x-openwebui-user-id") or "").strip() or None
+        force = bool(payload.get("force", False))
+        target_channel = str(payload.get("target_channel") or "all")
+        res = await orchestrator.evaluate_and_queue_proactive_checkins(
+            target_user_id=target_uid,
+            target_channel=target_channel,
+            force=force,
+        )
+        return JSONResponse(res)
 
     async def v1_devices_pair_endpoint(request: Request):
         try:
@@ -661,12 +752,51 @@ def build_http_app(server_instance: SkillsProviderServer):
         StarletteRoute("/v1/models", v1_models_endpoint, methods=["GET"]),
         StarletteRoute("/v1/chat/completions", v1_chat_completions_endpoint, methods=["POST"]),
         StarletteRoute("/v1/sessions/close", v1_sessions_close_endpoint, methods=["POST"]),
+        StarletteRoute("/v1/sessions/reap-idle", v1_sessions_reap_idle_endpoint, methods=["POST"]),
+        StarletteRoute("/v1/timelines", v1_timelines_endpoint, methods=["GET"]),
+        StarletteRoute("/v1/patterns", v1_patterns_endpoint, methods=["GET"]),
+        StarletteRoute("/v1/checkins/pending", v1_checkins_pending_endpoint, methods=["GET"]),
+        StarletteRoute("/v1/checkins/deliver", v1_checkins_deliver_endpoint, methods=["POST"]),
+        StarletteRoute("/v1/checkins/evaluate", v1_checkins_evaluate_endpoint, methods=["POST"]),
         StarletteRoute("/v1/devices/pair", v1_devices_pair_endpoint, methods=["POST"]),
         StarletteRoute("/v1/devices/resolve", v1_devices_resolve_endpoint, methods=["POST"]),
     ]
     for idx, rt in enumerate(custom_routes):
         mcp_app.router.routes.insert(idx, rt)
 
+    async def _companion_scheduler_loop() -> None:
+        reap_interval = max(10, int(os.getenv("DIFFY_SESSION_REAPER_INTERVAL_SECONDS", "60")))
+        proactive_interval = max(60, int(os.getenv("DIFFY_PROACTIVE_SWEEP_INTERVAL_SECONDS", "900")))
+        last_proactive_ts = 0.0
+        while True:
+            try:
+                await asyncio.sleep(reap_interval)
+                await orchestrator.reap_idle_sessions()
+                now_ts = time.time()
+                if now_ts - last_proactive_ts >= proactive_interval:
+                    last_proactive_ts = now_ts
+                    await orchestrator.evaluate_and_queue_proactive_checkins()
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                logger.warning(f"Companion background scheduler tick error: {exc}")
+
+    original_lifespan = mcp_app.router.lifespan_context
+
+    @asynccontextmanager
+    async def _combined_lifespan(app_obj):
+        async with original_lifespan(app_obj):
+            bg_task = asyncio.create_task(_companion_scheduler_loop())
+            try:
+                yield
+            finally:
+                bg_task.cancel()
+                try:
+                    await bg_task
+                except (asyncio.CancelledError, Exception):
+                    pass
+
+    mcp_app.router.lifespan_context = _combined_lifespan
     mcp_app.add_middleware(ApiKeyMiddleware)
     return mcp_app
 
